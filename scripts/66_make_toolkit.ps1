@@ -37,6 +37,9 @@ $env:CHERE_INVOKING = '1'
 function Invoke-Ucrt64([string]$Command) { & "$Msys\usr\bin\bash.exe" -lc $Command; if ($LASTEXITCODE -ne 0) { throw "Failed: $Command" } }
 function To-Msys([string]$Path) { '/' + $Path.Substring(0, 1).ToLower() + ($Path.Substring(2) -replace '\\', '/') }
 
+foreach ($local in 'game','save','save-backups','save-online','launcher.ini','ResortRecomp-Game.exe') {
+    if (Test-Path -LiteralPath (Join-Path $dest $local)) { throw "Local installation at $dest. Build to a fresh folder." }
+}
 if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
 New-Item -ItemType Directory -Force $dest, $work | Out-Null
 $tk = Join-Path $dest 'builder'
@@ -94,8 +97,14 @@ foreach ($f in Get-Content "$work\toolchain-files.txt") {
 
 # 5. The programs, their libraries, and the rest of what a player gets.
 Copy-Item "$build\Launcher.exe", "$build\PairRemote.exe", "$build\PairJoyCon.exe", "$build\*.dll" $dest
+# The simple target and launcher link against import libraries, which do not stage the DLLs.
+$deps = "$Aurora\build-mingw\_deps"
+Copy-Item "$deps\sdl3_prebuilt-src\bin\SDL3.dll" $dest -Force
+foreach ($dll in 'webgpu_dawn.dll','dxcompiler.dll','dxil.dll') {
+    Copy-Item "$deps\dawn_prebuilt-src\bin\$dll" $dest -Force
+}
 foreach ($dll in $runtimeDlls) { Copy-Item $dll $dest -Force }
-foreach ($dll in 'libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { Copy-Item "$Msys\ucrt64\bin\$dll" $dest -Force }
+foreach ($dll in 'zlib1.dll', 'libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll') { Copy-Item "$Msys\ucrt64\bin\$dll" $dest -Force }
 Copy-Item "$build\nand-template" $dest -Recurse
 New-Item -ItemType Directory "$dest\relay", "$dest\licenses" | Out-Null
 Copy-Item 'native\relay\wsr_relay.c', 'native\relay\wsr-relay.service', 'native\relay\README.md', 'native\relay\SERVER-SETUP.txt' "$dest\relay"
@@ -105,7 +114,6 @@ Copy-Item "$build\licenses\*" "$dest\licenses\"
 Copy-Item "$Aurora\LICENSE" "$dest\licenses\aurora-MIT.txt"
 Copy-Item "$work\toolchain-packages.txt" "$dest\licenses\compiler-packages.txt"
 # The licence texts of the graphics library's parts, and of the runtime DLLs from MSYS2.
-$deps = "$Aurora\build-mingw\_deps"
 foreach ($d in @{ 'abseil' = 'abseil-cpp-src\LICENSE'; 'fmt' = 'fmt-src\LICENSE'; 'freetype' = 'freetype-src\LICENSE.TXT';
                   'imgui' = 'imgui-src\LICENSE.txt'; 'nlohmann-json' = 'nlohmann_json-src\LICENSE.MIT'; 'libpng' = 'png-src\LICENSE';
                   'tracy' = 'tracy-src\LICENSE' }.GetEnumerator()) {
@@ -122,7 +130,7 @@ Set-Content "$dest\release.txt" "ResortRecomp $Version toolkit. This file keeps 
 # 6. Nothing from the game may be in it.
 $bad = Get-ChildItem $dest -Recurse -File | Where-Object {
     $_.Name -match '^(chunk_.*\.c|generated\.[ch]|main\.dol|.*\.(gcda|brsar|brstm|arc|tpl|wbfs|iso|rvz))$' -or
-    $_.Name -in @('launcher.ini', 'RFL_DB.dat', 'Sports2.dat', 'banner.bin', 'initial_pipeline_cache.db', 'WiiSportsResort-Native.exe') -or
+    $_.Name -in @('launcher.ini', 'RFL_DB.dat', 'Sports2.dat', 'banner.bin', 'initial_pipeline_cache.db', 'WiiSportsResort-Native.exe', 'ResortRecomp-Game.exe') -or
     $_.FullName -match '\\(game|save|build|analysis)\\'
 }
 if ($bad) { $bad | ForEach-Object { "Not allowed: $($_.FullName)" }; throw 'The toolkit has files it must not have' }

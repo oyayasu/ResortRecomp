@@ -2,6 +2,8 @@
    Layout follows the public disc format (wiibrew.org/wiki/Wii_disc): boot.bin at 0, bi2 at
    0x440, the apploader at 0x2440, and main.dol, fst.bin and game files where boot.bin and
    fst.bin say. Offsets here are relative to the game partition's data. */
+#include <errno.h>
+#include "startup.h"
 #include <stdlib.h>
 #include <string.h>
 #include "host.h"
@@ -33,6 +35,7 @@ static u8* load_whole(const char* relative, size_t* size) {
     snprintf(path, sizeof path, "%s/%s", root, relative);
     FILE* f = fopen(path, "rb");
     if (!f) {
+        startup_log("disc open %s failed: %s", relative, strerror(errno));
         fprintf(stderr, "Can't read %s\n", path);
         return NULL;
     }
@@ -45,6 +48,7 @@ static u8* load_whole(const char* relative, size_t* size) {
         data = NULL;
     }
     fclose(f);
+    startup_log("disc %s bytes=%zu read=%s", relative, *size, data ? "OK" : "failed");
     return data;
 }
 
@@ -96,6 +100,7 @@ static int by_offset(const void* a, const void* b) {
 /* Each FST entry is 12 bytes: type and name offset, file offset or parent, size or next. */
 static int walk_fst(void) {
     u32 count = (u32)load_be(fst + 8, 4);
+    if (!count || count > fst_size / 12u) return 0;
     const char* names = (const char*)fst + count * 12u;
     char prefix[16][600];
     u32 ends[16];
@@ -105,12 +110,14 @@ static int walk_fst(void) {
     for (u32 i = 1; i < count; i++) {
         while (depth && i >= ends[depth]) depth--;
         const u8* e = fst + i * 12u;
-        const char* name = names + (load_be(e, 4) & 0xFFFFFFu);
+        size_t at = (size_t)(load_be(e, 4) & 0xFFFFFFu), available = fst_size - count * 12u;
+        if (at >= available || !memchr(names + at, 0, available - at)) return 0;
+        const char* name = names + at;
         u32 value = (u32)load_be(e + 4, 4), size = (u32)load_be(e + 8, 4);
         char path[600];
-        snprintf(path, sizeof path, "%s/%s", prefix[depth], name);
+        if (snprintf(path, sizeof path, "%s/%s", prefix[depth], name) >= (int)sizeof path) return 0;
         if (e[0]) { /* a directory: size is the index just past its last entry */
-            if (depth + 1 == 16) return 0;
+            if (size <= i || size > ends[depth] || depth + 1 == 16) return 0;
             depth++;
             strcpy(prefix[depth], path);
             ends[depth] = size;
@@ -124,6 +131,10 @@ static int walk_fst(void) {
 }
 
 int disc_open(const char* game) {
+    if (strlen(game) >= sizeof root) {
+        startup_log("game path too long (%zu bytes)", strlen(game));
+        return 0;
+    }
     snprintf(root, sizeof root, "%s", game);
     boot = load_whole("sys/boot.bin", &boot_size);
     fst = load_whole("sys/fst.bin", &fst_size);
@@ -131,18 +142,28 @@ int disc_open(const char* game) {
     tmd = load_whole("tmd.bin", &tmd_size);
     ticket = load_whole("ticket.bin", &ticket_size);
     if (!boot || !fst || !bi2 || !tmd || !ticket) return 0;
+    if (boot_size < 0x440 || memcmp(boot, "RZTE01", 6) || fst_size < 12 || tmd_size < 0x18c ||
+        !ticket_size || !bi2_size || fst_size > 0x1800000u || bi2_size > ((0x1800000u - fst_size) & ~31u)) {
+        startup_log("invalid disc metadata or game ID (expected RZTE01)");
+        return 0;
+    }
 
     size_t apploader_size = 0, dol_size = 0;
     u8* apploader = load_whole("sys/apploader.img", &apploader_size);
     u8* dol = load_whole("sys/main.dol", &dol_size);
+    int valid = apploader && apploader_size && dol && dol_size >= 0x100;
     free(apploader);
     free(dol);
+    if (!valid) return 0;
     add_piece(0, (u32)boot_size, "sys/boot.bin");
     add_piece(0x440, (u32)bi2_size, "sys/bi2.bin");
     add_piece(0x2440, (u32)apploader_size, "sys/apploader.img");
     add_piece((u64)load_be(boot + 0x420, 4) << 2, (u32)dol_size, "sys/main.dol");
     add_piece((u64)load_be(boot + 0x424, 4) << 2, (u32)fst_size, "sys/fst.bin");
-    if (!walk_fst()) return 0;
+    if (!walk_fst()) {
+        startup_log("invalid or unsupported sys/fst.bin");
+        return 0;
+    }
     apply_mods();
     qsort(pieces, (size_t)piece_count, sizeof *pieces, by_offset);
 
@@ -152,7 +173,7 @@ int disc_open(const char* game) {
         piece_path(&pieces[i], path, sizeof path);
         FILE* f = fopen(path, "rb");
         if (f) fclose(f);
-        else missing++;
+        else if (++missing <= 8) startup_log("missing piece %s: %s", path, strerror(errno));
     }
     fprintf(report, "Disc: %d pieces from %s, %d missing\n", piece_count, root, missing);
     return missing == 0;

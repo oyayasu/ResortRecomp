@@ -2,6 +2,8 @@
    Loads main.dol, sets up the state the Wii's loader leaves behind, runs the translated code
    from a dispatch loop, and answers the hardware the game still touches directly. Registers
    without special handling just remember what was written. See docs/10-native-runtime.md. */
+#include <errno.h>
+#include "startup.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,7 +174,7 @@ void store_be(u8* p, u64 v, u32 size) {
 
 static u32 pi_fifo_base, pi_fifo_end, pi_fifo_write, gather_fill;
 static u32 pe_interrupt, pe_token;
-static volatile int stop_requested; /* also set from the graphics thread */
+static atomic_int stop_requested; /* also set from the graphics thread */
 static int fifo_is_live;
 static void update_fifo_is_live(void);
 static u32 pi_intsr, pi_intmr, ipc_ppcmsg, ipc_armmsg, ipc_ctrl, hw_irqflag, hw_irqmask;
@@ -229,7 +231,9 @@ static _Atomic u32 gx_signal_head, gx_signal_tail;
 
 static void post_gx_signal(u32 kind, u32 token) {
     u32 tail = atomic_load_explicit(&gx_signal_tail, memory_order_relaxed);
+    unsigned spins = 0;
     while (tail - atomic_load_explicit(&gx_signal_head, memory_order_acquire) >= GX_SIGNALS) {
+        if (++spins == (1u << 24)) startup_log("GX blocked: CPU signal queue full tail=%u", tail);
         if (stop_requested) return; /* the CPU thread has stopped taking them */
     }
     gx_signals[tail % GX_SIGNALS].kind = kind;
@@ -903,25 +907,42 @@ static int load_game(const char* game) {
     size_t size;
     snprintf(path, sizeof path, "%s/sys/main.dol", game);
     u8* dol = read_file(path, &size);
-    if (!dol) {
+    if (!dol || size < 0x100) {
+        free(dol);
+        startup_log("invalid or missing main.dol");
         fprintf(stderr, "Can't read %s\n", path);
         return 0;
     }
     /* The BSS range spans the small data sections, so it has to be cleared before they load. */
     u32 bss = (u32)load_be(dol + 0xD8, 4), bss_size = (u32)load_be(dol + 0xDC, 4);
-    memset(cpu.ram + (bss & 0x01FFFFFFu), 0, bss_size);
+    u32 start = bss & 0x01FFFFFFu;
+    if (bss_size && (start >= cpu.ram_size || bss_size > cpu.ram_size - start)) {
+        startup_log("invalid main.dol BSS range");
+        free(dol);
+        return 0;
+    }
+    if (bss_size) memset(cpu.ram + start, 0, bss_size);
     for (int i = 0; i < 18; i++) {
         u32 off = (u32)load_be(dol + i * 4, 4);
         u32 addr = (u32)load_be(dol + 0x48 + i * 4, 4);
         u32 len = (u32)load_be(dol + 0x90 + i * 4, 4);
-        if (len) memcpy(cpu.ram + (addr & 0x01FFFFFFu), dol + off, len);
+        if (!len) continue;
+        start = addr & 0x01FFFFFFu;
+        if (off > size || len > size - off || start >= cpu.ram_size || len > cpu.ram_size - start) {
+            startup_log("invalid main.dol section %d", i);
+            free(dol);
+            return 0;
+        }
+        memcpy(cpu.ram + start, dol + off, len);
     }
     cpu.pc = (u32)load_be(dol + 0xE0, 4);
     free(dol);
 
     snprintf(path, sizeof path, "%s/sys/boot.bin", game);
     u8* boot = read_file(path, &size);
-    if (!boot) {
+    if (!boot || size < 0x20) {
+        free(boot);
+        startup_log("invalid or missing boot.bin");
         fprintf(stderr, "Can't read %s\n", path);
         return 0;
     }
@@ -1091,6 +1112,7 @@ static u32 run_profile_from, run_profile_until;
 
 /* The CPU: on the main thread, or on its own when the graphics stream has the main thread. */
 static void cpu_loop(void) {
+    startup_log("CPU dispatch enter pc=%08X threaded=%d", cpu.pc, gx_thread_on);
     if (run_profile_until) profile_start(run_profile_from, run_profile_until, &cpu.pc, gx_adapter_frames);
     while (!stop_requested && total_cycles < run_max_cycles) {
         u32 pc = cpu.pc;
@@ -1131,6 +1153,14 @@ static void cpu_loop(void) {
 }
 
 int main(int argc, char** argv) {
+    startup_open();
+#ifdef RR_BUILD_ID
+    startup_log("build=%s argc=%d", RR_BUILD_ID, argc);
+#endif
+    if (argc == 1) {
+        startup_log("no arguments: developer headless defaults, use Launcher.exe for normal play");
+        fprintf(stderr, "For normal play, open Launcher.exe and press Play. No --window argument supplied.\n");
+    }
     const char* game = "exports/disc/DATA";
     const char* report_path = "analysis/native/run.txt";
     const char* nand = "exports/native-nand";
@@ -1219,8 +1249,10 @@ int main(int argc, char** argv) {
         printf("%u HID devices checked, Wii Remote %s\n", devices, found ? "found" : "not found");
         return 0;
     }
+    startup_log("args game=%s nand=%s report=%s window=%d gx-thread=%d", game, nand, report_path, window, gx_thread_wanted);
     report = fopen(report_path, "w");
     if (!report) {
+        startup_log("report open failed: %s", strerror(errno));
         fprintf(stderr, "Can't write %s\n", report_path);
         return 1;
     }
@@ -1231,10 +1263,18 @@ int main(int argc, char** argv) {
         snprintf(frames, sizeof frames, "%.*s-frames.txt", (int)stem, report_path);
         crash_install(report, frames, &cpu.pc, &cpu.lr);
     }
+    startup_log("report open, crash handler installed, allocating CPU memory");
     gx_debug_setup(preview_path, preview_every);
-    if (fifo_path && !(fifo_log = fopen(fifo_path, "wb"))) return 1;
+    if (fifo_path && !(fifo_log = fopen(fifo_path, "wb"))) {
+        startup_log("FIFO log open failed: %s", strerror(errno));
+        return 1;
+    }
     pc_counts = calloc(0x01800000u / 4u, sizeof(u32));
-    if (!pc_counts || !cpu_init(&cpu) || !cpu_alloc_mem2(&cpu, WII_MEM2_SIZE)) return 1;
+    if (!pc_counts || !cpu_init(&cpu) || !cpu_alloc_mem2(&cpu, WII_MEM2_SIZE)) {
+        startup_log("CPU memory allocation failed");
+        return 1;
+    }
+    startup_log("CPU memory ready, checking mods");
     cpu.external_read = external_read;
     cpu.external_write = external_write;
     cpu.instruction_fallback = fallback;
@@ -1255,10 +1295,23 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-    if (!disc_open(game) || !load_game(game)) return 1;
+    startup_log("disc_open enter");
+    if (!disc_open(game)) {
+        startup_log("disc_open failed");
+        fflush(report);
+        return 1;
+    }
+    fflush(report);
+    startup_log("disc_open OK, load_game enter");
+    if (!load_game(game)) {
+        startup_log("load_game failed");
+        return 1;
+    }
+    startup_log("load_game OK, applying mods");
     mods_patch_memory();
     if (net_relay && !net_host_room && !net_join_room) net_relay = NULL;
     if (net_host_port || net_join || net_relay) { /* online: everyone is here before the game starts */
+        startup_log("online room setup before window");
         static char online_save[600];
         RemoteCalibration mine;
         memset(&mine, 0, sizeof mine);
@@ -1290,14 +1343,23 @@ int main(int argc, char** argv) {
         }
         gx_sync_signals = 1;
     }
+    startup_log("input setup enter");
     fake_remote_setup(input_path);
     if (sim_until) fake_remote_simulate(sim_from, sim_until);
     else if ((window == 1 || scan_remote) && !net_active()) fake_remote_use_real(); /* online: stand-ins only, for now */
-    if (window && !gx_adapter_start(argc, argv, window == 2, capture_path, capture_every)) return 1;
+    startup_log("input ready, window requested=%d", window);
+    if (window && !gx_adapter_start(argc, argv, window == 2, capture_path, capture_every)) {
+        startup_log("graphics startup stopped");
+        return 1;
+    }
     if (log_until) gx_adapter_copy_log(log_from, log_until);
     if (shot_target) gx_adapter_copy_shot(shot_frame, shot_target);
+    startup_log("audio setup enter");
     audio_setup(window == 1, wav_path, audio_log);
+    startup_log("IOS setup enter");
     ios_init(nand);
+    startup_log("IOS ready, starting execution");
+    fflush(report);
     cpu.msr = 0x00002032u;  /* FP, IR, DR, RI */
     cpu.hid2 = 0xE0000000u; /* paired singles and quantized loads on */
 
@@ -1309,6 +1371,7 @@ int main(int argc, char** argv) {
        records the stream in order with CPU events, so it keeps one thread. */
     if (window && gx_thread_wanted && !fifo_log && gx_thread_setup()) gx_thread_run(cpu_loop);
     else cpu_loop();
+    startup_log("CPU stopped: %s", stop_reason);
     /* Beside the report, so a test run never replaces what a play session left. */
     char beside[600];
     size_t stem = strlen(report_path) > 4 && !strcmp(report_path + strlen(report_path) - 4, ".txt")
@@ -1320,8 +1383,11 @@ int main(int argc, char** argv) {
     snprintf(beside, sizeof beside, "%.*s-frames.txt", (int)stem, report_path);
     gx_adapter_save_frames(beside);
     write_report();
-    fclose(report);
+    fflush(report);
+    startup_log("graphics shutdown enter");
     gx_adapter_stop();
+    startup_log("graphics shutdown returned");
+    fclose(report);
     if (fifo_log) { /* memory at the end, so display lists and textures can be looked up */
         char path[1024];
         fclose(fifo_log);

@@ -140,14 +140,39 @@ int run_and_wait(const std::wstring& command, const fs::path& folder) {
     return int(code);
 }
 
+// Keep transport errors and early loader exits, even if the game never reaches main.
+// Never log the full command line (it may contain online room details).
+void launch_log(const fs::path& folder, const std::string& message) {
+    SYSTEMTIME t;
+    GetSystemTime(&t);
+    char stamp[80];
+    std::snprintf(stamp, sizeof stamp, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ launcher=%lu ",
+                  t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId());
+    std::ofstream file(folder / "analysis/native/launcher.log", std::ios::app);
+    file << stamp << message << std::endl;
+}
+
 bool start_program(const std::wstring& command, const fs::path& folder) {
+    launch_log(folder, "CreateProcess enter cwd=" + folder.u8string());
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
     std::wstring cmd = command;
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.wstring().c_str(), &si, &pi))
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.wstring().c_str(), &si, &pi)) {
+        DWORD error = GetLastError();
+        launch_log(folder, "CreateProcess failed Win32=" + std::to_string(error));
         return false;
+    }
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    launch_log(folder, "started pid=" + std::to_string(pi.dwProcessId));
+    std::thread([folder, child = pi.hProcess, pid = pi.dwProcessId] {
+        DWORD code;
+        if (WaitForSingleObject(child, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(child, &code)) {
+            char result[100];
+            std::snprintf(result, sizeof result, "pid=%lu exit=0x%08lX", pid, code);
+            launch_log(folder, result);
+        }
+        CloseHandle(child);
+    }).detach();
     return true;
 }
 

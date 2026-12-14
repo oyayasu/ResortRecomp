@@ -1,4 +1,5 @@
 // The only host file that touches aurora. Everything here is plain calls, with no game knowledge.
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,19 @@
 #include <dolphin/vi.h>
 
 #include "aurora_glue.h"
+#include "startup.h"
+
+// The pinned static library puts this optional logger in system_info.cpp.obj.
+// Supply it here so Windows startup never waits for WMI (Next(WBEM_INFINITE))
+// or a second DXGI enumeration just to print hardware names. Dawn still reports
+// its actual adapter. A control probe can link the original object for comparison.
+#if defined(_WIN32) && !defined(RR_ORIGINAL_SYSTEM_INFO)
+namespace aurora {
+void log_system_information() {
+  startup_log("Aurora optional WMI/DXGI inventory skipped");
+}
+}
+#endif
 
 static bool g_unpaced = false; // --unpaced 1: no pacing, so a test measures how fast this PC can run the game
 
@@ -45,14 +59,29 @@ static void command(uint16_t sub) {
 
 extern "C" FILE* report; // the host's run report
 
-static void log_line(AuroraLogLevel level, const char* module, const char* message, unsigned int) {
+static std::atomic<bool> starting{true};
+
+static void log_line(AuroraLogLevel level, const char* module, const char* message, unsigned int len) {
+  if (starting.load(std::memory_order_relaxed) || level >= LOG_ERROR)
+    startup_log("Aurora[%d] %s: %.*s", int(level), module, int(len), message);
   if (level >= LOG_WARNING) {
-    std::fprintf(report, "aurora %s: %s\n", module, message);
+    std::fprintf(report, "aurora %s: %.*s\n", module, int(len), message);
     std::fflush(report);
   }
 }
 
-static bool g_exit;
+static bool g_exit, frame_open;
+
+static const char* backend_name(AuroraBackend b) {
+  switch (b) {
+  case BACKEND_AUTO: return "auto";
+  case BACKEND_D3D11: return "d3d11";
+  case BACKEND_D3D12: return "d3d12";
+  case BACKEND_VULKAN: return "vulkan";
+  case BACKEND_NULL: return "null";
+  default: return "other";
+  }
+}
 
 static void pump_events() {
   const AuroraEvent* event = aurora_update();
@@ -62,6 +91,42 @@ static void pump_events() {
     }
     ++event;
   }
+}
+
+// Only bound first-frame retries. A minimized or paused running game must be able
+// to resume. A blocking call *inside* Aurora is distinct from repeated false returns.
+static bool begin_frame(bool first) {
+  using clock = std::chrono::steady_clock;
+  const auto start = clock::now();
+  auto next_log = start;
+  unsigned retries = 0;
+  while (!g_exit) {
+    if (first && !retries) startup_log("first aurora_update enter");
+    pump_events();
+    if (g_exit) {
+      startup_log("window close requested");
+      break;
+    }
+    if (first && !retries) startup_log("first aurora_begin_frame enter");
+    if (aurora_begin_frame()) {
+      frame_open = true;
+      if (first || retries) startup_log("begin_frame OK retries=%u", retries);
+      return true;
+    }
+    ++retries;
+    auto now = clock::now();
+    if (now >= next_log) {
+      startup_log("begin_frame pending retries=%u flags=0x%llx SDL=%s", retries,
+                  (unsigned long long)SDL_GetWindowFlags(aurora_get_window()), SDL_GetError());
+      next_log = now + std::chrono::seconds(5);
+    }
+    if (first && now - start >= std::chrono::seconds(30)) {
+      startup_log("first frame unavailable after 30s of retries");
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
 }
 
 namespace aurora::gfx::efb {
@@ -82,7 +147,7 @@ int glue_init(int argc, char** argv, uint32_t width, uint32_t height, int quiet)
   }
   config.appName = "Wii Sports Resort";
   config.logCallback = &log_line;
-  config.logLevel = LOG_WARNING;
+  config.logLevel = LOG_INFO;
   config.windowWidth = 1280;
   config.windowHeight = 720;
   config.vsync = true;
@@ -117,6 +182,7 @@ int glue_init(int argc, char** argv, uint32_t width, uint32_t height, int quiet)
       // Read by aurora's adapter request (native/patches/aurora-adapter-choice.patch). Its fallback adapter, drawing
       // on the processor, isn't offered: this Dawn build has none ("No supported adapters" with every backend).
       if (!std::strcmp(argv[i + 1], "low")) _putenv_s("AURORA_POWER_PREFERENCE", "low");
+      else if (!std::strcmp(argv[i + 1], "fast")) _putenv_s("AURORA_POWER_PREFERENCE", "fast");
     } else if (!std::strcmp(argv[i], "--backend")) { // auto, d3d11, d3d12, vulkan
       const char* b = argv[i + 1];
       config.desiredBackend = !std::strcmp(b, "d3d11")    ? BACKEND_D3D11
@@ -130,7 +196,29 @@ int glue_init(int argc, char** argv, uint32_t width, uint32_t height, int quiet)
   // from a multisampled one (it stops the program). A higher --scale smooths edges instead.
   config.msaa = 1;
   if (config.maxTextureAnisotropy > 16) config.maxTextureAnisotropy = 16;
-  aurora_initialize(argc, argv, &config);
+  const char* power = std::getenv("AURORA_POWER_PREFERENCE");
+  startup_log("aurora_initialize enter requested=%s power=%s size=%ux%u fullscreen=%d quiet=%d",
+              backend_name(config.desiredBackend), power ? power : "default", config.windowWidth,
+              config.windowHeight, int(config.startFullscreen), quiet);
+  const auto info = aurora_initialize(argc, argv, &config);
+  const char* video = SDL_GetCurrentVideoDriver();
+  startup_log("aurora_initialize returned backend=%s video=%s window=%p", backend_name(info.backend),
+              video ? video : "none", (void*)info.window);
+  if (!info.window) {
+    startup_log("missing SDL window: %s", SDL_GetError());
+    aurora_shutdown();
+    return 0;
+  }
+  // Aurora's first update can wait for an event indefinitely on a hidden window.
+  if (SDL_GetWindowFlags(info.window) & SDL_WINDOW_HIDDEN) {
+    startup_log("SDL window still hidden, retrying show");
+    if (!SDL_ShowWindow(info.window) || (SDL_GetWindowFlags(info.window) & SDL_WINDOW_HIDDEN)) {
+      startup_log("SDL window stayed hidden: %s", SDL_GetError());
+      aurora_shutdown();
+      return 0;
+    }
+  }
+  startup_log("SDL window flags=0x%llx, VIConfigure enter", (unsigned long long)SDL_GetWindowFlags(info.window));
 
   GXRenderModeObj mode{};
   mode.fbWidth = static_cast<uint16_t>(width);
@@ -150,11 +238,12 @@ int glue_init(int argc, char** argv, uint32_t width, uint32_t height, int quiet)
     VISetFrameBufferScale(static_cast<float>(efb_scale));
   }
 
-  pump_events();
-  while (!g_exit && !aurora_begin_frame()) {
-    pump_events();
+  if (!begin_frame(true)) {
+    aurora_shutdown();
+    return 0;
   }
-  return !g_exit;
+  starting.store(false, std::memory_order_relaxed);
+  return 1;
 }
 
 // The same as aurora's inline write_data: write_data_grow doubles the buffer on every call.
@@ -398,7 +487,8 @@ void glue_read_input(GlueInput* in) {
 }
 
 void glue_shutdown(void) {
-  aurora_end_frame();
+  if (frame_open) aurora_end_frame();
+  frame_open = false;
   aurora_shutdown();
 }
 
@@ -423,12 +513,16 @@ static void apply_title() {
 }
 
 int glue_next_frame(int paced) {
+  static uint32_t frames;
+  if (!frame_open) return 0;
+  if (!frames) startup_log("first aurora_end_frame enter");
   aurora_end_frame();
+  frame_open = false;
+  if (!frames) startup_log("first aurora_end_frame returned");
   finish_capture();
   if (paced && !g_unpaced) {
     pace();
   }
-  static uint32_t frames;
   if (++frames % 120 == 0) {
     const AuroraStats* stats = aurora_get_stats();
     std::fprintf(report, "aurora stats: draws %u merged %u pipelines %u queued %u verts %u fps %.1f\n",
@@ -436,10 +530,6 @@ int glue_next_frame(int paced) {
                  stats->queuedPipelines, stats->lastVertSize, aurora_get_fps());
   }
   apply_title();
-  pump_events();
-  while (!g_exit && !aurora_begin_frame()) {
-    pump_events();
-  }
-  return !g_exit;
+  return begin_frame(false);
 }
 }

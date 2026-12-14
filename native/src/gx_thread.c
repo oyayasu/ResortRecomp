@@ -15,6 +15,7 @@
 #include "gx_thread.h"
 #include "gx_stream.h"
 #include "crash.h"
+#include "startup.h"
 
 #define RING_SIZE (64u << 20)
 #define RING_MASK (RING_SIZE - 1u)
@@ -38,6 +39,7 @@ int gx_thread_setup(void) {
     ring = VirtualAlloc(NULL, RING_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     data_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     gx_thread_on = ring && data_event;
+    startup_log("GX ring=%s event=%s", ring ? "ready" : "failed", data_event ? "ready" : "failed");
     return gx_thread_on;
 }
 
@@ -49,7 +51,9 @@ static void wake_consumer(void) {
 }
 
 void gx_thread_put(const u8* bytes, u32 size) {
+    unsigned spins = 0;
     while (tail_local + size - atomic_load_explicit(&ring_head, memory_order_acquire) > RING_SIZE) {
+        if (++spins == (1u << 20)) startup_log("CPU blocked: GX ring full tail=%u", tail_local);
         wake_consumer(); /* full: the graphics thread is behind */
         SwitchToThread();
     }
@@ -71,10 +75,17 @@ static void wait_for(u32 until) {
     wake_consumer();
     u64 start = ticks();
     u32 spins = 0;
+    ULONGLONG next_report = GetTickCount64() + 5000;
     while ((s32)(atomic_load_explicit(&ring_head, memory_order_acquire) - until) < 0) {
         if (atomic_load_explicit(&cpu_finished, memory_order_relaxed)) break;
         if (++spins < 4000) _mm_pause();
-        else SwitchToThread();
+        else {
+            if (!(spins & 0xFFFFu) && GetTickCount64() >= next_report) {
+                startup_log("CPU waiting for GX head=%u target=%u tail=%u", atomic_load(&ring_head), until, tail_local);
+                next_report = GetTickCount64() + 5000;
+            }
+            SwitchToThread();
+        }
     }
     waited_ticks += ticks() - start;
     waits++;
@@ -111,17 +122,25 @@ void gx_thread_run(void (*cpu)(void)) {
     /* Translated code turns guest calls into host calls, so the CPU thread gets a big stack. */
     HANDLE thread = CreateThread(NULL, 256u << 20, cpu_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!thread) {
+        startup_log("CPU CreateThread failed Win32=%lu, using main thread", GetLastError());
         gx_thread_on = 0;
         cpu();
         return;
     }
+    startup_log("GX consumer waiting for first packet");
+    int first = 1;
     u32 head = 0;
     for (;;) {
         u32 tail = atomic_load_explicit(&ring_tail, memory_order_acquire);
         if (tail != head) {
             u32 size = tail - head, at = head & RING_MASK;
             if (size > RING_SIZE - at) size = RING_SIZE - at;
+            if (first) startup_log("GX first consume enter bytes=%u", size);
             gx_stream_consume(ring + at, size);
+            if (first) {
+                startup_log("GX first consume returned");
+                first = 0;
+            }
             head += size;
             atomic_store_explicit(&ring_head, head, memory_order_release);
             continue;

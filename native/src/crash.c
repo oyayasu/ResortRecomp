@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "crash.h"
+#include "startup.h"
 #include "gx_stream.h"
 
 static FILE* crash_report;
@@ -51,6 +52,7 @@ static void write_stack(CONTEXT* context) {
 
 static void finish(const char* what, CONTEXT* context) {
     if (InterlockedExchange(&crashed, 1)) return; /* only the first thread to die writes */
+    startup_log("crash: %s", what);
     if (crash_report) {
         fprintf(crash_report, "Crashed: %s", what);
         if (context) fprintf(crash_report, " at program offset %llX", program_offset(context->Rip));

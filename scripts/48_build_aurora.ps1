@@ -24,12 +24,14 @@ if (-not $Aurora) { $Aurora = Join-Path $tools 'aurora' }
 New-Item -ItemType Directory -Force (Join-Path $root 'analysis\native'), (Join-Path $root 'exports\native-build') | Out-Null
 $log = Join-Path $root 'analysis\native\aurora-build.log'
 $env:PATH = "$Msys\ucrt64\bin;$Msys\usr\bin;$env:PATH"
+$link = Join-Path $tools 'aurora-link'
+$linkFlags = $link -replace '\\', '/'
 $flags = '-D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000000'
 
 & cmake -S $Aurora -B "$Aurora\build-mingw" -G Ninja -DCMAKE_BUILD_TYPE=Release `
     -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ `
     "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags" `
-    "-DCMAKE_EXE_LINKER_FLAGS=-LC:/Tools/aurora-link -Wl,-u,WinMain" `
+    "-DCMAKE_EXE_LINKER_FLAGS=-L$linkFlags -Wl,-u,WinMain" `
     -DAURORA_RVL=ON -DAURORA_ENABLE_DVD=OFF -DAURORA_ENABLE_CARD=OFF -DAURORA_ENABLE_THP=OFF `
     -DAURORA_ENABLE_TESTS=OFF *> (Join-Path $root 'analysis\native\aurora-configure.log')
 if ($LASTEXITCODE -ne 0) { throw 'Configure failed, see analysis\native\aurora-configure.log' }
@@ -73,7 +75,6 @@ if (-not (Select-String -Path "$Aurora\lib\webgpu\gpu.cpp" -Pattern 'AURORA_POWE
     if ($LASTEXITCODE -ne 0) { throw 'aurora changed, review native/patches/aurora-adapter-choice.patch' }
 }
 
-$link = Join-Path $tools 'aurora-link'
 New-Item -ItemType Directory -Force $link | Out-Null
 & g++ -std=c++20 "-I$Aurora/build-mingw/_deps/dawn_prebuilt-src/include" -c (Join-Path $root 'native\aurora-link\comsuppw.cpp') -o "$link\comsuppw.o"
 if ($LASTEXITCODE -ne 0) { throw 'The comsuppw stand-in did not compile' }

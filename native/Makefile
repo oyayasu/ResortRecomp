@@ -103,7 +103,7 @@ chunks: $(CHUNK_OBJS)
 $(OUT)/WiiSportsResort-Native.exe: $(CHUNK_OBJS) $(HOST_OBJS) $(GLUE_OBJ) $(OUT)/obj/cpu_core.o
 	$(CXX) $(PGO_LINK) -o $@ $(OUT)/obj/*.o -L$(AURORA_LINK) -L$(AURORA_BUILD) -Wl,-u,WinMain -Wl,--stack,67108864 @$(OUT)/aurora.rsp -lhid -lsetupapi -lwinmm -lws2_32 -lole32 -lwindowscodecs -lm
 
-$(GLUE_OBJ): src/aurora_glue.cpp src/aurora_glue.h | $(OUT)/obj
+$(GLUE_OBJ): src/aurora_glue.cpp src/aurora_glue.h src/startup.h | $(OUT)/obj
 	$(CXX) -std=c++20 -O2 -g -Wall -Isrc $(AURORA_FLAGS) -c $< -o $@
 
 # A patched copy of a chunk, when there is one, is used instead of the original.
