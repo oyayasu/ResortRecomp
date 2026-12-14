@@ -1,0 +1,44 @@
+name: Import pinned ResortRecomp history once
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import.yml']
+permissions: {}
+jobs:
+  import:
+    if: github.repository == 'oyayasu/ResortRecomp' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Import only verified commits and tags into origin
+        run: |
+          set -euo pipefail
+          test "$(git rev-list --count HEAD)" = 1
+          git remote add upstream https://github.com/Hottuck71/ResortRecomp.git
+          git remote set-url --push upstream DISABLED
+          git fetch --tags upstream main
+          test "$(git rev-parse upstream/main)" = fcd9ebe5785f03d67d43aa122d4fd100b236b491
+          test "$(git rev-list --count upstream/main)" = 15
+          git show-ref --tags | sort -k2 | diff -u - /dev/fd/3 3<<'TAGS'
+          d8864f18ff9f935c5760efb117f020cbfbe070b2 refs/tags/v1.0.0
+          5093e7b84df56384b927c4d13ee12d17b431305e refs/tags/v1.1.0
+          48d3592c4505cd77fdb0cac0053041b91790e405 refs/tags/v1.1.1
+          4ffbf8621f40898571c0ddd816da50be1df8ec8c refs/tags/v1.1.2
+          7eac3814217154cacff8c3282252746e1db84ba8 refs/tags/v1.1.3
+          500b3fe6e0cf16ca7e822b05a81a4e30e3fff052 refs/tags/v1.1.4
+          e9ad45581b043f67558fb085aadb9e1d4f25ae4c refs/tags/v1.1.5
+          0655bbf71c98869de3b0f1f3c200716b808e0c88 refs/tags/v1.1.6
+          9d3deaa9239da46771b66ff26fd5a17e07cdae9e refs/tags/v1.1.7
+          fcd9ebe5785f03d67d43aa122d4fd100b236b491 refs/tags/v1.2.0
+          TAGS
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --allow-unrelated-histories --no-commit upstream/main
+          git diff --cached --exit-code upstream/main -- . ':!.github/workflows/import.yml'
+          git commit -m 'Import original ResortRecomp v1.2.0 with complete history and notices'
+          git push --atomic origin HEAD:refs/heads/main --tags
