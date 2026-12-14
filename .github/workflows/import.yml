@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   import:
-    if: github.repository == 'oyayasu/ResortRecomp' && github.event.created && github.run_attempt == 1
+    if: github.repository == 'oyayasu/ResortRecomp' && github.event.before == 'b912a67d329be8c0be930fdab8f24fdea61ac29c' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -18,7 +18,7 @@ jobs:
       - name: Import only verified commits and tags into origin
         run: |
           set -euo pipefail
-          test "$(git rev-list --count HEAD)" = 1
+          test "$(git rev-list --count HEAD)" = 2
           git remote add upstream https://github.com/Hottuck71/ResortRecomp.git
           git remote set-url --push upstream DISABLED
           git fetch --tags upstream main
