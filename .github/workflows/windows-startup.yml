@@ -1,0 +1,70 @@
+name: Windows startup checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-startup.yml'
+      - 'native/src/aurora_glue.cpp'
+      - 'native/src/startup.*'
+      - 'native/tools/startup_probe.c'
+      - 'scripts/build-startup-probes.ps1'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Get pinned headers and original game-free toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-Source($repo, $revision, $folder) {
+            curl.exe -fsSL --retry 3 "https://codeload.github.com/$repo/tar.gz/$revision" -o "$folder.tar.gz"
+            if ($LASTEXITCODE) { throw "Download failed for $repo" }
+            New-Item -ItemType Directory $folder | Out-Null
+            tar.exe -xzf "$folder.tar.gz" --strip-components 1 -C $folder
+            if ($LASTEXITCODE) { throw "Extraction failed for $repo" }
+          }
+          Get-Source 'encounter/aurora' 'f77492f74b0a81895511220bafa6bdc7e8bb9734' 'aurora'
+          Get-Source 'libsdl-org/SDL' 'f00dc919ca35b9756316e86c4777392de442f9b2' 'sdl'
+          Get-Source 'ocornut/imgui' '4806a1924ff6181180bf5e4b8b79ab4394118875' 'imgui'
+          curl.exe -fsSL --retry 3 'https://github.com/Hottuck71/ResortRecomp/releases/download/v1.2.0/ResortRecomp-1.2.0.zip' -o toolkit.zip
+          if ((Get-FileHash toolkit.zip).Hash -ne 'db7cba0e22bf64ecc5515b9feceb3bf1512a9f05821a986c8304397d32d57d02') {
+            throw 'Unexpected upstream toolkit hash'
+          }
+          tar.exe -xf toolkit.zip
+          if ($LASTEXITCODE) { throw 'Toolkit extraction failed' }
+      - name: Compile both Windows probes with the bundled GCC
+        shell: pwsh
+        run: |
+          ./scripts/build-startup-probes.ps1 -Toolkit "$PWD/ResortRecomp" -Aurora "$PWD/aurora" -Sdl "$PWD/sdl"
+      - name: Exercise real graphics startup on the hosted adapter
+        shell: pwsh
+        working-directory: ResortRecomp
+        run: |
+          foreach ($mode in 'control','patched') {
+            $p = Start-Process -PassThru -FilePath "$PWD/probe-$mode.exe" -ArgumentList '--backend auto --gpu fast'
+            if (!$p.WaitForExit(60000)) {
+              if (!$p.HasExited) { $p.Kill() }
+              Write-Warning "$mode timed out"
+            } else {
+              Write-Host "$mode process exit $($p.ExitCode)"
+            }
+          }
+          $log = Get-Content analysis/native/startup.log
+          $log | ForEach-Object { Write-Host $_ }
+          if (!($log -match 'graphics probe enter') -or !($log -match 'inventory skipped')) {
+            throw 'Loader or Aurora entry failed'
+          }
+          if (!($log -match 'graphics probe frames=120')) {
+            Write-Warning 'No completed frame test. Inspect the actual backend and driver above.'
+          }
+      - name: Rebuild launcher with toolkit compiler
+        shell: pwsh
+        run: |
+          ./scripts/build_launcher.ps1 -Toolkit "$PWD\ResortRecomp" -ImGui "$PWD\imgui" -Sdl "$PWD\sdl"
