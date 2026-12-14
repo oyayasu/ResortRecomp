@@ -43,26 +43,28 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/build-startup-probes.ps1 -Toolkit "$PWD/ResortRecomp" -Aurora "$PWD/aurora" -Sdl "$PWD/sdl"
-      - name: Exercise real graphics startup on the hosted adapter
-        shell: pwsh
+      - name: Check all six startup paths and local report collection
+        shell: powershell
         working-directory: ResortRecomp
         run: |
-          foreach ($mode in 'control','patched') {
-            $p = Start-Process -PassThru -FilePath "$PWD/probe-$mode.exe" -ArgumentList '--backend auto --gpu fast'
-            if (!$p.WaitForExit(60000)) {
-              if (!$p.HasExited) { $p.Kill() }
-              Write-Warning "$mode timed out"
-            } else {
-              Write-Host "$mode process exit $($p.ExitCode)"
-            }
-          }
+          ./diagnose-startup.ps1
+          $runs = Get-Content analysis/native/probe.log
+          $runs | ForEach-Object { Write-Host $_ }
           $log = Get-Content analysis/native/startup.log
           $log | ForEach-Object { Write-Host $_ }
-          if (!($log -match 'graphics probe enter') -or !($log -match 'inventory skipped')) {
-            throw 'Loader or Aurora entry failed'
+          if (@($runs -match ' starting ').Count -ne 6 -or @($log -match 'graphics probe enter').Count -ne 6) {
+            throw 'Missing prerequisite, loader failure or incomplete probe set'
           }
-          if (!($log -match 'graphics probe frames=120')) {
-            Write-Warning 'No completed frame test. Inspect the actual backend and driver above.'
+          $ids = @($runs | Where-Object { $_ -match ' pid=(\d+)$' } | ForEach-Object { ($_ -split 'pid=')[-1] })
+          $patched = $log | Where-Object { $_ -match ("pid=" + $ids[1] + " ") }
+          if (!($patched -match 'inventory skipped') -or !($patched -match 'graphics probe frames=120') -or
+              !($patched -match 'graphics probe shutdown returned') -or
+              !(@($runs -match 'exit=|timeout pid=|probe error')[1] -match 'exit=0x00000000')) {
+            throw 'Patched automatic startup did not complete'
+          }
+          if (!(Get-ChildItem -Filter 'Relatorios-*.zip')) { throw 'No local report archive' }
+          if (@($runs -match 'exit=0x00000000').Count -ne 6) {
+            Write-Warning 'At least one other probe failed. Inspect selected adapters and logs.'
           }
       - name: Rebuild launcher with toolkit compiler
         shell: pwsh
